@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RATE, repairGap, makeExample, encodeWav } from './studioEngine';
+import { RATE, repairGap, recoverPause, makeExample, encodeWav } from './studioEngine';
 
 // Deterministic test-only signal, never a user-audio fixture.
 function signal(seconds = 5, seed = 731): Float32Array {
@@ -130,6 +130,204 @@ describe('repairGap', () => {
   });
 });
 
+function paused(clean = signal(), join = 2, duration = 1, offset = 0.5) {
+  const cut = Math.round(join * RATE), removed = Math.round(duration * RATE);
+  const primary = new Float32Array(clean.length - removed);
+  primary.set(clean.subarray(0, cut));
+  primary.set(clean.subarray(cut + removed), cut);
+  return { clean, primary, backup: clean.slice(Math.round(offset * RATE)), join, duration, offset };
+}
+
+describe('recoverPause', () => {
+  it.each([0, 0.5, 1.25])('restores a deleted pause exactly with backup start offset %s', offset => {
+    const f = paused(signal(), 2, 1, offset);
+    const p = f.primary.slice(), b = f.backup.slice();
+    const result = recoverPause(f.primary, f.backup, 2);
+    expect(result.join).toBe(2);
+    expect(result.backupStart).toBe(2 - offset);
+    expect(result.backupEnd).toBe(3 - offset);
+    expect(result.samples).not.toBe(f.primary);
+    equalSamples(result.samples, f.clean);
+    equalSamples(f.primary, p); equalSamples(f.backup, b);
+  });
+
+  it('recovers a non-round sample-grid cut with extra leading backup audio', () => {
+    const join = 2 + 37 / RATE, duration = 0.35 + 11 / RATE;
+    const f = paused(signal(), join, duration, 0);
+    const prefix = signal(0.3, 47);
+    const backup = new Float32Array(prefix.length + f.clean.length);
+    backup.set(prefix); backup.set(f.clean, prefix.length);
+    const result = recoverPause(f.primary, backup, join - 0.15);
+    expect(result.join).toBe(join);
+    expect(result.backupStart).toBe((Math.round(join * RATE) + prefix.length) / RATE);
+    expect(result.backupEnd).toBe((Math.round((join + duration) * RATE) + prefix.length) / RATE);
+    equalSamples(result.samples, f.clean);
+  });
+
+  it.each([-0.15, 0.15])('uses the narrower window when wide anchors lack shared coverage (mark error %s)', error => {
+    const f = paused(signal(), 2, 1, 1.25);
+    const result = recoverPause(f.primary, f.backup, 2 + error);
+    expect(result.join).toBe(2); equalSamples(result.samples, f.clean);
+  });
+
+  it.each([-0.5, -0.45, -0.15, 0.15, 0.45, 0.5])('refines a mark displaced by %s seconds without duplicating or skipping samples', error => {
+    const f = paused();
+    const result = recoverPause(f.primary, f.backup, f.join + error);
+    expect(result.join).toBe(f.join);
+    expect(result.backupStart).toBe(1.5); expect(result.backupEnd).toBe(2.5);
+    equalSamples(result.samples, f.clean);
+  });
+
+  it('refuses marks outside the refinement window rather than blindly inserting', () => {
+    const f = paused();
+    for (const mark of [1.35, 2.65]) expect(() => recoverPause(f.primary, f.backup, mark)).toThrow();
+  });
+
+  it.each([0.5, 3.5])('accepts exactly half-second actual context at join %s with rough marks', join => {
+    const f = paused(signal(), join, 1, 0);
+    const mark = join === 0.5 ? join - 0.15 : join + 0.15;
+    const result = recoverPause(f.primary, f.backup, mark);
+    expect(result.join).toBe(join); equalSamples(result.samples, f.clean);
+  });
+
+  it('accepts one second of primary with exactly half a second on each side', () => {
+    const f = paused(signal(2), 0.5, 1, 0);
+    const result = recoverPause(f.primary, f.backup, 0.65);
+    expect(result.join).toBe(0.5); equalSamples(result.samples, f.clean);
+  });
+
+  it('rejects actual joins with less than half-second context', () => {
+    for (const join of [0.49, 3.51]) {
+      const f = paused(signal(), join, 1, 0);
+      expect(() => recoverPause(f.primary, f.backup, join)).toThrow();
+    }
+  });
+
+  it.each([0.1, 0.125, 2])('accepts credible deleted duration %s, without an aggressive minimum or maximum', duration => {
+    const f = paused(signal(6), 2, duration);
+    const result = recoverPause(f.primary, f.backup, 2.15);
+    expect(result.join).toBe(2);
+    expect(result.backupEnd - result.backupStart).toBeCloseTo(duration, 12);
+    equalSamples(result.samples, f.clean);
+  });
+
+  it('rejects no pause, a sub-100 ms edit and backwards timing', () => {
+    const clean = signal();
+    expect(() => recoverPause(clean, clean.slice(RATE / 2), 2.15)).toThrow(/No credible deleted pause/);
+    const f = paused(clean, 2, 0.099);
+    expect(() => recoverPause(f.primary, f.backup, 2)).toThrow(/No credible deleted pause/);
+    // Primary has material added relative to the supposed backup, not deleted.
+    const deletedBackup = paused(clean, 2, 1, 0).primary;
+    expect(() => recoverPause(clean, deletedBackup, 2)).toThrow();
+    expect(() => recoverPause(clean, deletedBackup, 2.5)).toThrow(/No credible deleted pause/);
+  });
+
+  it('rejects unrelated, repeated and time-reversed backups without mutation', () => {
+    const f = paused();
+    const duplicated = new Float32Array(f.backup.length * 2);
+    duplicated.set(f.backup); duplicated.set(f.backup, f.backup.length);
+    for (const backup of [signal(5, 96), duplicated, f.backup.slice().reverse()]) {
+      const p = f.primary.slice(), b = backup.slice();
+      expect(() => recoverPause(f.primary, backup, 2)).toThrow();
+      equalSamples(f.primary, p); equalSamples(backup, b);
+    }
+  });
+
+  it('rejects periodic ambiguity and silent anchors or recovered audio', () => {
+    const tone = new Float32Array(5 * RATE);
+    for (let i = 0; i < tone.length; i++) tone[i] = 0.2 * Math.sin(2 * Math.PI * 440 * i / RATE);
+    const periodic = paused(tone, 2, 1, 0);
+    expect(() => recoverPause(periodic.primary, periodic.backup, 2)).toThrow(/unique, reliable/);
+    const f = paused();
+    expect(() => recoverPause(new Float32Array(f.primary.length), f.backup, 2)).toThrow(/Insufficient shared sound/);
+    expect(() => recoverPause(f.primary, new Float32Array(f.backup.length), 2)).toThrow(/unique, reliable/);
+    f.backup.fill(0, 1.5 * RATE, 2.5 * RATE);
+    expect(() => recoverPause(f.primary, f.backup, 2)).toThrow(/pinpoint|silent or too quiet/);
+  });
+
+  it('rejects an acoustically ambiguous silent cut despite matching distant anchors', () => {
+    const clean = signal();
+    clean.fill(0, Math.round(1.94 * RATE), Math.round(2.06 * RATE));
+    clean.fill(0, Math.round(2.94 * RATE), Math.round(3.06 * RATE));
+    const f = paused(clean);
+    expect(() => recoverPause(f.primary, f.backup, 2.15)).toThrow(/Cannot pinpoint/);
+  });
+
+  it('rejects cut damage and strong contradictory local audio even with good anchors', () => {
+    for (const [start, duration] of [[1.97, 0.06], [1.7, 0.06]]) {
+      const f = paused();
+      f.primary.set(signal(duration, 19), Math.round(start * RATE));
+      expect(() => recoverPause(f.primary, f.backup, 2.15)).toThrow(/pinpoint|inconsistent/);
+    }
+  });
+
+  it('refuses two nearby deletions instead of combining them at one inaccurate splice', () => {
+    const f = paused();
+    const extra = Math.round(0.2 * RATE), secondCut = Math.round(2.15 * RATE);
+    const primary = new Float32Array(f.primary.length - extra);
+    primary.set(f.primary.subarray(0, secondCut));
+    primary.set(f.primary.subarray(secondCut + extra), secondCut);
+    const original = primary.slice();
+    expect(() => recoverPause(primary, f.backup, 2.1)).toThrow(/pinpoint|inconsistent/);
+    equalSamples(primary, original);
+  });
+
+  it('refuses codec-like smearing across the cut and accepts ordinary PCM16 quantization', () => {
+    const f = paused();
+    const encoded = f.backup.map(x => Math.round(x * 32767) / 32767);
+    const result = recoverPause(f.primary, encoded, 1.85);
+    expect(result.join).toBe(2);
+    const damaged = f.primary.slice();
+    for (let i = Math.round(1.98 * RATE); i < Math.round(2.02 * RATE); i++) {
+      damaged[i] = 0.25 * (f.primary[i - 1] + f.primary[i] + f.primary[i + 1] + f.primary[i + 2]);
+    }
+    expect(() => recoverPause(damaged, f.backup, 1.85)).toThrow(/pinpoint|inconsistent/);
+  });
+
+  it('handles modest filtering, gain, DC and noise with near-sample-accurate refinement', () => {
+    const f = paused();
+    const noise = signal(f.backup.length / RATE, 29);
+    const original = f.backup.slice();
+    for (let i = 0; i < f.backup.length; i++) {
+      f.backup[i] = 0.65 * (0.95 * original[i] + 0.05 * original[Math.max(0, i - 1)]) + 0.02 + noise[i] * 0.03;
+    }
+    const p = f.primary.slice(), b = f.backup.slice();
+    const result = recoverPause(f.primary, f.backup, 2.15);
+    expect(Math.abs(result.join - 2)).toBeLessThanOrEqual(1 / RATE);
+    expect(result.backupEnd - result.backupStart).toBeCloseTo(1, 12);
+    const cut = Math.round(result.join * RATE);
+    equalSamples(result.samples.subarray(0, cut), p.subarray(0, cut));
+    equalSamples(result.samples.subarray(cut, cut + RATE), b.subarray(Math.round(result.backupStart * RATE), Math.round(result.backupEnd * RATE)));
+    equalSamples(result.samples.subarray(cut + RATE), p.subarray(cut));
+    equalSamples(f.primary, p); equalSamples(f.backup, b);
+  });
+
+  it('validates timestamps, input bounds, finite data and insufficient backup', () => {
+    const f = paused();
+    for (const mark of [NaN, Infinity, -0.01, 4.01]) expect(() => recoverPause(f.primary, f.backup, mark)).toThrow(/mark/);
+    expect(() => recoverPause(new Float32Array(), f.backup, 2)).toThrow(/nonempty/);
+    expect(() => recoverPause(f.primary, new Float32Array(100), 2)).toThrow(/Insufficient/);
+    expect(() => recoverPause(new Float32Array(60 * RATE + 1), f.backup, 2)).toThrow(/60 seconds/);
+    expect(() => recoverPause(f.primary, new Float32Array(60 * RATE + 1), 2)).toThrow(/60 seconds/);
+    f.primary[0] = NaN;
+    expect(() => recoverPause(f.primary, f.backup, 2)).toThrow(/non-finite/);
+    f.primary[0] = 0; f.backup[0] = Infinity;
+    expect(() => recoverPause(f.primary, f.backup, 2)).toThrow(/non-finite/);
+  });
+
+  it('accepts and encodes exactly 60 restored seconds, but refuses one sample over the total limit', async () => {
+    const f = paused(signal(60), 2, 1, 0);
+    const result = recoverPause(f.primary, f.backup, 2);
+    equalSamples(result.samples, f.clean);
+    const blob = encodeWav(result.samples);
+    expect(blob.size).toBe(44 + 60 * RATE * 2);
+    const view = new DataView(await blob.arrayBuffer());
+    expect(view.getUint32(40, true)).toBe(60 * RATE * 2);
+    const longer = new Float32Array(f.primary.length + 1); longer.set(f.primary);
+    expect(() => recoverPause(longer, f.backup, 2)).toThrow(/60-second total output limit/);
+  }, 20000);
+});
+
 describe('encodeWav', () => {
   it('writes little-endian PCM16 mono WAV metadata, clamping and payload correctly', async () => {
     const samples = new Float32Array([-2, -1, -0.5, 0, 0.5, 1, 2]);
@@ -156,4 +354,12 @@ describe('encodeWav', () => {
     expect(() => encodeWav(new Float32Array([Infinity]))).toThrow(/non-finite/);
     expect(() => encodeWav(new Float32Array())).toThrow(/nonempty/);
   });
+});
+
+it('restores the missing second in the shipped recorder-pause example', () => {
+  const { primary, backup, start } = makeExample('pause');
+  const restored = recoverPause(primary, backup, start);
+  expect(restored.join).toBe(start);
+  expect(restored.samples.length - primary.length).toBe(RATE);
+  equalSamples(restored.samples.subarray(RATE / 2), backup);
 });

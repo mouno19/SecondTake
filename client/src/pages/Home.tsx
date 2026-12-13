@@ -19,7 +19,10 @@ import {
 } from "lucide-react";
 import TrackInputs, { type Track } from "../components/TrackInputs";
 import GapEditor from "../components/GapEditor";
+import PauseEditor from "../components/PauseEditor";
 import { makeExample } from "../lib/studioEngine";
+
+type RepairMode = "gap" | "pause";
 
 const agentUrl =
   "https://asi1.ai/ai/agent1qwze58x6de7hpq5g2yap0490ngy8sdrq0pvt22v0wdy4kylp2w6c7ac03wc";
@@ -134,7 +137,7 @@ function Help({ close }: { close: () => void }) {
         <ol>
           {[
             [
-              "Record the same moment twice",
+              "Record once, on two devices",
               "Start both devices before the interview. A clap helps. A second performance of the same words will not match.",
             ],
             [
@@ -142,12 +145,12 @@ function Help({ close }: { close: () => void }) {
               "Choose files or allow microphone access. If recording is blocked in an embedded browser, open the studio in its own tab or choose a file. Each clip must be 60 seconds or less.",
             ],
             [
-              "Mark only the damaged section",
-              "Leave at least half a second of shared audio before and after the gap. The tool checks both edges before using the backup.",
+              "Listen for a gap or a jump",
+              "If a stretch is silent or damaged, mark its start and end. If the paused recorder skips straight ahead, choose Recover a recorder pause and mark only the jump. The uninterrupted recording goes in Backup. Keep at least half a second of shared sound on both sides.",
             ],
             [
               "Compare, then save",
-              "Listen to Original and Repaired at the same position. If you are happy, download the 16 kHz mono WAV. Your source files are never overwritten.",
+              "Listen from just before the repair in both versions. A recovered pause makes the result longer; a repaired gap keeps its length. Download a new 16 kHz mono WAV when you’re happy. The studio supports up to 60 seconds per recording and result.",
             ],
           ].map(([a, b]) => (
             <li key={a}>
@@ -172,11 +175,12 @@ export default function Home() {
     [backup, setBackup] = useState<Track | null>(null),
     [active, setActive] = useState<1 | 2 | 3>(1),
     [example, setExample] = useState<{ start: number; end: number }>(),
+    [mode, setMode] = useState<RepairMode>("gap"),
     [session, setSession] = useState(0),
     [guide, setGuide] = useState(false),
     [busy, setBusy] = useState(false),
     [menu, setMenu] = useState(false),
-    [replace, setReplace] = useState(false);
+    [replace, setReplace] = useState<RepairMode | null>(null);
   const work = useRef<HTMLElement>(null),
     confirmDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -201,15 +205,35 @@ export default function Home() {
     },
     []
   );
-  function loadExample() {
-    const data = makeExample();
-    setPrimary({ name: "Example · primary.wav", samples: data.primary });
+  function loadExample(next: RepairMode) {
+    const data = makeExample(next);
+    setMode(next);
+    setPrimary({
+      name:
+        next === "pause"
+          ? "Example · paused recorder.wav"
+          : "Example · primary.wav",
+      samples: data.primary,
+    });
     setBackup({ name: "Example · backup.wav", samples: data.backup });
     setExample({ start: data.start, end: data.end });
     setSession(s => s + 1);
     setActive(2);
-    setReplace(false);
+    setReplace(null);
     goWork();
+  }
+  function requestExample(next: RepairMode) {
+    if (primary || backup) setReplace(next);
+    else loadExample(next);
+  }
+  function chooseMode(next: RepairMode) {
+    if (next === mode) return;
+    if (example) {
+      loadExample(next);
+      return;
+    }
+    setMode(next);
+    setActive(2);
   }
   const changeStage = useCallback((s: 2 | 3) => setActive(s), []);
   const ready = Number(!!primary) + Number(!!backup);
@@ -274,20 +298,26 @@ export default function Home() {
               Audio repair studio<span>.</span>
             </h1>
             <p>
-              Fill a gap in one recording with the same moment from another.
-              Real backup audio, never generated speech.
+              Fill a silent gap or bring back the seconds a paused recorder
+              skipped. Real backup audio, never generated speech.
             </p>
-            <button
-              disabled={busy}
-              className="btn btn-example"
-              onClick={() => {
-                if (primary || backup) setReplace(true);
-                else loadExample();
-              }}
-            >
-              <FlaskConical size={16} />
-              Try an example <ArrowRight size={16} />
-            </button>
+            <div className="example-actions">
+              <button
+                disabled={busy}
+                className="btn btn-example"
+                onClick={() => requestExample("gap")}
+              >
+                <FlaskConical size={16} />
+                Try an example <ArrowRight size={16} />
+              </button>
+              <button
+                className="example-pause"
+                disabled={busy}
+                onClick={() => requestExample("pause")}
+              >
+                Try a paused recording <ArrowRight size={14} />
+              </button>
+            </div>
           </div>
           <SignalPanel />
         </div>
@@ -317,8 +347,12 @@ export default function Home() {
                     String(i + 1).padStart(2, "0")
                   )}
                 </span>
-                <span className="rail-long">{title}</span>
-                <span className="rail-short">{short}</span>
+                <span className="rail-long">
+                  {i === 1 && mode === "pause" ? "Mark the jump" : title}
+                </span>
+                <span className="rail-short">
+                  {i === 1 && mode === "pause" ? "Mark jump" : short}
+                </span>
                 {i < 2 && <ChevronRight size={15} className="rail-sep" />}
               </div>
             ))}
@@ -380,13 +414,53 @@ export default function Home() {
                     {example ? "Example session" : "Your session"} · 2 tracks
                   </span>
                 </div>
-                <GapEditor
-                  key={session}
-                  primary={primary}
-                  backup={backup}
-                  initialGap={example}
-                  onStage={changeStage}
-                />
+                <section className="repair-choice" aria-label="Repair mode">
+                  <div className="overline">
+                    WHAT DO YOU HEAR IN THE PRIMARY?
+                  </div>
+                  <div className="repair-options">
+                    <button
+                      type="button"
+                      aria-label="Replace a damaged section"
+                      aria-pressed={mode === "gap"}
+                      onClick={() => chooseMode("gap")}
+                    >
+                      <strong>Replace a damaged section</strong>
+                      <span>
+                        The time is still there, but the sound is missing or
+                        bad.
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Recover a recorder pause"
+                      aria-pressed={mode === "pause"}
+                      onClick={() => chooseMode("pause")}
+                    >
+                      <strong>Recover a recorder pause</strong>
+                      <span>
+                        The recording jumps ahead after you press resume.
+                      </span>
+                    </button>
+                  </div>
+                </section>
+                {mode === "pause" ? (
+                  <PauseEditor
+                    key={`pause-${session}`}
+                    primary={primary}
+                    backup={backup}
+                    initialJoin={example?.start}
+                    onStage={changeStage}
+                  />
+                ) : (
+                  <GapEditor
+                    key={session}
+                    primary={primary}
+                    backup={backup}
+                    initialGap={example}
+                    onStage={changeStage}
+                  />
+                )}
               </>
             )
           )}
@@ -420,7 +494,7 @@ export default function Home() {
         <dialog
           className="guide-dialog small-dialog"
           ref={confirmDialog}
-          onCancel={() => setReplace(false)}
+          onCancel={() => setReplace(null)}
         >
           <div className="guide-body">
             <span className="overline">EXAMPLE SESSION</span>
@@ -430,10 +504,13 @@ export default function Home() {
               change.
             </p>
             <div className="dialog-actions">
-              <button className="btn" onClick={() => setReplace(false)}>
+              <button className="btn" onClick={() => setReplace(null)}>
                 Keep my tracks
               </button>
-              <button className="btn btn-dark" onClick={loadExample}>
+              <button
+                className="btn btn-dark"
+                onClick={() => loadExample(replace)}
+              >
                 Load example
               </button>
             </div>

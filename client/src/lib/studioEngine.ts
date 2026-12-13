@@ -52,7 +52,9 @@ function fft(real: Float64Array, imag: Float64Array, inverse = false): void {
   if (inverse) for (let i = 0; i < n; i++) { real[i] /= n; imag[i] /= n; }
 }
 
-function makeLocator(backup: Float32Array): (anchor: Float32Array) => number {
+function makeLocator(
+  backup: Float32Array, minScore = MIN_SCORE, minMargin = MIN_MARGIN,
+): (anchor: Float32Array) => number {
   if (backup.length < ANCHOR) throw new Error('Insufficient shared sound in the backup.');
   let size = 1;
   while (size < backup.length + ANCHOR - 1) size *= 2;
@@ -102,7 +104,7 @@ function makeLocator(backup: Float32Array): (anchor: Float32Array) => number {
     for (let i = 0; i < count; i++) {
       if (Math.abs(i - index) > EXCLUSION) runnerUp = Math.max(runnerUp, scores[i]);
     }
-    if (best < MIN_SCORE || best - runnerUp < MIN_MARGIN) {
+    if (best < minScore || best - runnerUp < minMargin) {
       throw new Error('No unique, reliable match in both recordings. Original unchanged.');
     }
     return index;
@@ -146,8 +148,147 @@ export function repairGap(
   return { samples, backupStart: left / RATE, backupEnd: right / RATE };
 }
 
+/** Positive correlation and an affine fit tolerate modest gain, DC and noise. */
+function pauseMatch(primary: Float32Array, backup: Float32Array, start: number, end: number, offset: number) {
+  let p = 0, b = 0, pp = 0, bb = 0, pb = 0;
+  const n = end - start;
+  for (let i = start; i < end; i++) {
+    const x = primary[i], y = backup[i + offset];
+    p += x; b += y; pp += x * x; bb += y * y; pb += x * y;
+  }
+  const pv = Math.max(0, pp - p * p / n), bv = Math.max(0, bb - b * b / n);
+  const covariance = pb - p * b / n;
+  const audible = pv / n >= MIN_ANCHOR_STD ** 2 && bv / n >= MIN_ANCHOR_STD ** 2;
+  const gain = bv > 0 ? covariance / bv : 0;
+  return {
+    score: audible ? covariance / Math.sqrt(pv * bv) : 0,
+    audible, gain, dc: (p - gain * b) / n, variance: pv / n,
+  };
+}
+
+/**
+ * Recover audio DELETED by a recorder pause (not a silent interval).
+ * All timestamps are seconds on their respective input timelines. The returned
+ * join is the refined primary splice, not the user's approximate mark.
+ * Search within ±0.5 s of the mark, constrained to leave 0.5 s on each side.
+ * If distant anchors cannot be matched, try ±0.2 s instead; never discard strong
+ * contradictory local evidence to force a result from a smaller window.
+ * Unique guarded anchors establish separate offsets; local acoustic evidence
+ * must establish one sharp change between them. No stretching or crossfade:
+ * clean same-master recordings recover sample-exactly. Different microphones,
+ * clock drift, silence or codec damage can make a cut unknowable: refuse rather
+ * than duplicate/skip speech. Inputs and the restored output are limited to 60 s.
+ */
+export function recoverPause(
+  primary: Float32Array, backup: Float32Array, joinSeconds: number,
+): { samples: Float32Array; backupStart: number; backupEnd: number; join: number } {
+  validate(primary, 'Primary'); validate(backup, 'Backup');
+  if (!Number.isFinite(joinSeconds) || joinSeconds < 0 || joinSeconds > primary.length / RATE) {
+    throw new Error('Choose a pause mark within the primary recording. Original unchanged.');
+  }
+  const mark = Math.round(joinSeconds * RATE);
+  let low = Math.max(ANCHOR, mark - RATE / 2);
+  let high = Math.min(primary.length - ANCHOR, mark + RATE / 2);
+  if (low > high) {
+    throw new Error('Leave at least half a second of audio on both sides of the actual pause. Original unchanged.');
+  }
+  // Never let an anchor straddle ANY candidate cut. 300 ms plus a 25 ms guard
+  // still fits when the actual join has only the minimum half-second context.
+  const guard = Math.round(RATE * 0.025), length = Math.round(RATE * 0.3);
+  const locate = makeLocator(backup, 0.85, 0.1);
+  let leftEnd = low - guard, leftStart = leftEnd - length;
+  let rightStart = high + guard, rightEnd = rightStart + length;
+  let leftOffset: number, rightOffset: number;
+  try {
+    leftOffset = locate(primary.subarray(leftStart, leftEnd)) - leftStart;
+    rightOffset = locate(primary.subarray(rightStart, rightEnd)) - rightStart;
+  } catch (error) {
+    low = Math.max(ANCHOR, mark - Math.round(RATE * 0.2));
+    high = Math.min(primary.length - ANCHOR, mark + Math.round(RATE * 0.2));
+    if (low > high) throw error;
+    leftEnd = low - guard; leftStart = leftEnd - length;
+    rightStart = high + guard; rightEnd = rightStart + length;
+    leftOffset = locate(primary.subarray(leftStart, leftEnd)) - leftStart;
+    rightOffset = locate(primary.subarray(rightStart, rightEnd)) - rightStart;
+  }
+  const duration = rightOffset - leftOffset;
+  if (duration < Math.round(0.1 * RATE)) {
+    throw new Error('No credible deleted pause of at least 0.1 seconds was found. Check the recordings and mark. Original unchanged.');
+  }
+  if (primary.length + duration > MAX_SAMPLES) {
+    throw new Error('Restoring this pause would exceed the 60-second total output limit. Use shorter clips. Original unchanged.');
+  }
+  if (low + leftOffset < 0 || high + rightOffset > backup.length) {
+    throw new Error('The backup does not cover the pause and both sides. Original unchanged.');
+  }
+  const leftFit = pauseMatch(primary, backup, leftStart, leftEnd, leftOffset);
+  const rightFit = pauseMatch(primary, backup, rightStart, rightEnd, rightOffset);
+  if (leftFit.score < 0.85 || rightFit.score < 0.85) {
+    throw new Error('The recordings do not share reliable forward audio on both sides. Original unchanged.');
+  }
+  // Offset-specific prediction residuals: the minimum cumulative difference is
+  // the change point. The mark is NOT used as a tie breaker or insertion point.
+  const costs = new Float64Array(high - low + 1);
+  const scale = Math.max(MIN_ANCHOR_STD ** 2, (leftFit.variance + rightFit.variance) / 2);
+  let cost = 0, best = 0, cut = low;
+  for (let i = low; i < high; i++) {
+    const a = primary[i] - (leftFit.gain * backup[i + leftOffset] + leftFit.dc);
+    const b = primary[i] - (rightFit.gain * backup[i + rightOffset] + rightFit.dc);
+    cost += (a * a - b * b) / scale;
+    costs[i - low + 1] = cost;
+    if (cost < best) { best = cost; cut = i + 1; }
+  }
+  // A broad minimum (e.g. silence at the cut) has no defensible splice time.
+  // Scale the plausibility band by measured prediction noise, not by the full
+  // energy of the anchor speech. The latter overstates uncertainty when loud
+  // words surround a quieter but accurately aligned join. Keep an energy floor
+  // even for bit-identical sources; a silent/ambiguous plateau still cannot pass.
+  const residualFraction = Math.max(1 - leftFit.score ** 2, 1 - rightFit.score ** 2);
+  const costBand = RATE * 0.005 * Math.min(1, Math.max(0.1, 4 * residualFraction));
+  let first = high, last = low;
+  for (let i = low; i <= high; i++) {
+    if (costs[i - low] <= best + costBand) { first = Math.min(first, i); last = i; }
+  }
+  const uncertain = 'Cannot pinpoint one reliable pause boundary near that mark. Move the mark or use cleaner shared audio. Original unchanged.';
+  if (last - first > RATE * 0.008) throw new Error(uncertain);
+
+  const verify = (start: number, end: number, expected: number, other: number, strict: boolean) => {
+    const match = pauseMatch(primary, backup, start, end, expected);
+    const alternative = pauseMatch(primary, backup, start, end, other);
+    if (strict && (!match.audible || match.score < 0.85 || match.score - alternative.score < 0.15)) {
+      throw new Error(uncertain);
+    }
+    if (match.audible && (match.score < 0.75 || alternative.score > match.score + 0.1)) {
+      throw new Error('Audio near the pause has inconsistent timing or damage. Original unchanged.');
+    }
+  };
+  // Directly adjacent evidence guards against codec/cut damage or a second
+  // edit. Longer local blocks reject contradictory evidence elsewhere in the
+  // search window, even if the distant anchors happen to agree.
+  const near = Math.round(RATE * 0.01), block = Math.round(RATE * 0.02);
+  verify(cut - near, cut, leftOffset, rightOffset, true);
+  verify(cut, cut + near, rightOffset, leftOffset, true);
+  for (let end = cut; end - block >= low; end -= block) {
+    verify(end - block, end, leftOffset, rightOffset, false);
+  }
+  for (let start = cut; start + block <= high; start += block) {
+    verify(start, start + block, rightOffset, leftOffset, false);
+  }
+  const backupStart = cut + leftOffset, backupEnd = cut + rightOffset;
+  let energy = 0;
+  for (let i = backupStart; i < backupEnd; i++) energy += backup[i] * backup[i];
+  if (Math.sqrt(energy / duration) < MIN_FILL_RMS) {
+    throw new Error('The recovered backup interval is silent or too quiet. Original unchanged.');
+  }
+  const samples = new Float32Array(primary.length + duration);
+  samples.set(primary.subarray(0, cut));
+  samples.set(backup.subarray(backupStart, backupEnd), cut);
+  samples.set(primary.subarray(cut), cut + duration);
+  return { samples, backupStart: backupStart / RATE, backupEnd: backupEnd / RATE, join: cut / RATE };
+}
+
 /** A deterministic, clearly synthesized plucked/chiming texture, not user audio. */
-export function makeExample(): { primary: Float32Array; backup: Float32Array; start: number; end: number } {
+export function makeExample(mode: 'gap' | 'pause' = 'gap'): { primary: Float32Array; backup: Float32Array; start: number; end: number } {
   const clean = new Float32Array(8 * RATE);
   const notes = [261.63, 329.63, 392, 523.25, 440, 293.66, 349.23, 587.33,
     659.25, 392, 493.88, 349.23, 523.25, 293.66, 440, 698.46, 329.63, 587.33, 261.63, 523.25];
@@ -164,6 +305,13 @@ export function makeExample(): { primary: Float32Array; backup: Float32Array; st
     clean[i] = tail * envelope * (0.24 * Math.sin(phase)
       + 0.075 * Math.sin(phase * 2.003) + 0.04 * Math.sin(phase * 3.017)
       + 0.075 * texture * Math.exp(-local * 12));
+  }
+  if (mode === 'pause') {
+    const join = Math.round(3.3 * RATE), omitted = RATE;
+    const primary = new Float32Array(clean.length - omitted);
+    primary.set(clean.subarray(0, join));
+    primary.set(clean.subarray(join + omitted), join);
+    return { primary, backup: clean.slice(RATE / 2), start: join / RATE, end: join / RATE };
   }
   const primary = clean.slice();
   primary.fill(0, 3 * RATE, 4 * RATE);

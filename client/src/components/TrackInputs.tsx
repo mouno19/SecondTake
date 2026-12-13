@@ -386,8 +386,8 @@ function TrackCard({
       </header>
       <p className="sti-subtitle">
         {primary
-          ? "The recording with the gap."
-          : "The same moment, from a second device."}
+          ? "The recording that paused or lost sound."
+          : "The other device, which kept recording the same moment."}
       </p>
       <input
         ref={input}
