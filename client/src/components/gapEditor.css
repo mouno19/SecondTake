@@ -142,7 +142,7 @@
   width: 100%;
   height: 160px;
   display: block;
-  touch-action: none;
+  touch-action: pan-y;
   cursor: crosshair;
   user-select: none;
 }
@@ -164,6 +164,15 @@
   stroke: var(--ge-coral);
   stroke-width: 2;
   vector-effect: non-scaling-stroke;
+}
+.gap-editor .ge-marker-label {
+  fill: #83422d;
+  font-size: 24px;
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: #f0f1eb;
+  stroke-width: 5px;
+  pointer-events: none;
 }
 .gap-editor .ge-playhead {
   stroke: var(--ge-ink);
@@ -263,7 +272,7 @@
   font-size: 12px;
   line-height: 1.2;
   font-weight: 650;
-  min-height: 36px;
+  min-height: 44px;
 }
 .gap-editor .ge-segment button[aria-pressed="true"] {
   color: var(--ge-ink);
@@ -297,9 +306,36 @@
   font-size: 12px;
   line-height: 1.7;
 }
+.gap-editor .ge-mark-here {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.gap-editor .ge-mark-here button {
+  background: #eef3ec;
+  color: var(--ge-ink);
+  border-color: #cbd8c7;
+}
+.gap-editor .ge-mark-here > span {
+  font-size: 12px;
+  color: var(--ge-muted);
+  font-variant-numeric: tabular-nums;
+}
+.gap-editor .ge-guidance {
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  background: #eef3ec;
+  border: 1px solid #d9e3d5;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
 .gap-editor .ge-fields {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
   align-items: end;
   gap: 16px;
 }
@@ -503,6 +539,12 @@
   .gap-editor .ge-play {
     min-width: 82px;
   }
+  .gap-editor .ge-scrub {
+    flex-basis: 100%;
+  }
+  .gap-editor .ge-scrub input {
+    height: 44px;
+  }
   .gap-editor .ge-time {
     width: 100%;
     text-align: right;
@@ -511,9 +553,26 @@
   .gap-editor .ge-mark-title {
     flex-wrap: wrap;
   }
+  .gap-editor .ge-mark-title .ge-segment {
+    display: flex;
+    width: 100%;
+  }
+  .gap-editor .ge-mark-title .ge-segment button {
+    flex: 1;
+    min-width: 0;
+  }
+  .gap-editor .ge-mark-here button {
+    flex: 1 1 100px;
+  }
+  .gap-editor .ge-mark-here > span {
+    width: 100%;
+  }
   .gap-editor .ge-fields {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 13px;
+  }
+  .gap-editor .ge-fields input {
+    font-size: 16px;
   }
   .gap-editor .ge-context-play {
     grid-column: 1 / -1;

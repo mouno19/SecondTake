@@ -25,9 +25,11 @@ export default function GapEditor({
 }: GapEditorProps) {
   const id = useId();
   const duration = primary.samples.length / RATE;
-  const [startText, setStartText] = useState(String(initialGap?.start ?? 0.5));
+  const [startText, setStartText] = useState(
+    initialGap ? String(initialGap.start) : ""
+  );
   const [endText, setEndText] = useState(
-    String(initialGap?.end ?? Math.min(1.5, Math.max(0.5, duration - 0.5)))
+    initialGap ? String(initialGap.end) : ""
   );
   const [mode, setMode] = useState<"start" | "end">("start");
   const [result, setResult] = useState<Repair | null>(null);
@@ -60,6 +62,20 @@ export default function GapEditor({
     end > start &&
     end <= duration;
   const contextReady = validRange && start >= 0.5 && duration - end >= 0.5;
+  const selectionGuidance =
+    !startText.trim() && !endText.trim()
+      ? "No gap selected. Mark the actual start and end; times are not detected automatically."
+      : !startText.trim() || !endText.trim()
+        ? `Still needed: the gap ${!startText.trim() ? "start" : "end"}. Mark it at playback position or enter its time.`
+        : !Number.isFinite(start) || !Number.isFinite(end)
+          ? "Enter valid seconds for both markers."
+          : start < 0 || end < 0 || start > duration || end > duration
+            ? "Keep both markers inside the recording; choose the actual gap."
+            : end <= start
+              ? "End must be after start. Move the end to where the actual gap finishes."
+              : !contextReady
+                ? "Need 0.5 seconds of intact audio on each side. For a gap at the recording edge, use a primary with more surrounding audio—not inaccurate marks."
+                : "Ready to preview. Check that the marks enclose only the actual gap and the 0.5 seconds on each side are intact.";
 
   useEffect(() => {
     callbackRef.current(result ? 3 : 2);
@@ -71,13 +87,9 @@ export default function GapEditor({
     setResult(null);
     setSource("original");
     setError("");
-    setStartText(String(initialRef.current?.start ?? 0.5));
-    setEndText(
-      String(
-        initialRef.current?.end ??
-          Math.min(1.5, Math.max(0.5, primary.samples.length / RATE - 0.5))
-      )
-    );
+    setStartText(initialRef.current ? String(initialRef.current.start) : "");
+    setEndText(initialRef.current ? String(initialRef.current.end) : "");
+    setMode("start");
     playheadRef.current = 0;
     resumeRef.current = false;
     setPlayhead(0);
@@ -221,7 +233,25 @@ export default function GapEditor({
       setSource("original");
     }
   }
+  function stopPlayback() {
+    resumeRef.current = false;
+    const audio = audioRef.current;
+    audio?.pause();
+    const position =
+      audio && Number.isFinite(audio.currentTime)
+        ? clamp(audio.currentTime, 0, duration)
+        : playheadRef.current;
+    playheadRef.current = position;
+    setPlayhead(position);
+    setPlaying(false);
+    return position;
+  }
+  function markHere(which: "start" | "end") {
+    mark(which, stopPlayback());
+    setMode(which === "start" ? "end" : "start");
+  }
   function mark(which: "start" | "end", value: number) {
+    if (!Number.isFinite(value)) return;
     invalidate();
     (which === "start" ? setStartText : setEndText)(
       clamp(value, 0, duration).toFixed(3)
@@ -229,7 +259,9 @@ export default function GapEditor({
   }
   function pointerTime(event: PointerEvent<SVGSVGElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
-    return clamp((event.clientX - rect.left) / rect.width, 0, 1) * duration;
+    return rect.width > 0
+      ? clamp((event.clientX - rect.left) / rect.width, 0, 1) * duration
+      : 0;
   }
   function onPointerDown(event: PointerEvent<SVGSVGElement>) {
     if (event.button !== 0 || busy || !duration) return;
@@ -322,9 +354,7 @@ export default function GapEditor({
   }
   async function preview() {
     if (!contextReady) {
-      setError(
-        "Select a gap with an end after its start, and leave at least 0.5 seconds of intact audio on both sides. Adjust the markers, then try again."
-      );
+      setError(selectionGuidance);
       return;
     }
     const task = ++taskRef.current;
@@ -356,14 +386,12 @@ export default function GapEditor({
       setPlayhead(playheadRef.current);
       setResult(repaired);
       setSource("repaired");
-    } catch (cause) {
+    } catch {
       if (task !== taskRef.current) return;
-      const detail =
-        cause instanceof Error ? cause.message : "No reliable match was found.";
       setResult(null);
       setSource("original");
       setError(
-        `Repair not applied. ${detail} Try a tighter gap with clear, intact context on both sides, or choose a backup that contains the same passage. Your original file is unchanged.`
+        "No usable match found. Your original is unchanged. Check that the backup captured the same moment and that both tracks have clear sound just before and after your marks. Adjust the actual gap marks or choose another simultaneous backup, then try again."
       );
     } finally {
       if (task === taskRef.current) setBusy(false);
@@ -437,7 +465,9 @@ export default function GapEditor({
           <span>
             {validRange
               ? `${(end - start).toFixed(3)} s selected`
-              : "Choose a valid gap"}
+              : !startText && !endText
+                ? "No gap selected"
+                : "Check gap markers"}
           </span>
         </div>
         <svg
@@ -454,7 +484,11 @@ export default function GapEditor({
               ? clamp(mode === "start" ? start : end, 0, duration)
               : 0
           }
-          aria-valuetext={`${mode === "start" ? startText : endText} seconds`}
+          aria-valuetext={
+            Number.isFinite(mode === "start" ? start : end)
+              ? `${mode === "start" ? start : end} seconds`
+              : `${mode === "start" ? "Start" : "End"} marker not set`
+          }
           aria-describedby={`${id}-wave-help`}
           aria-disabled={busy}
           onKeyDown={onWaveKey}
@@ -493,6 +527,26 @@ export default function GapEditor({
               y2="180"
               className="ge-marker"
             />
+          )}
+          {Number.isFinite(start) && (
+            <text
+              x={clamp(selectionLeft + 8, 8, 910)}
+              y="28"
+              className="ge-marker-label"
+              aria-hidden="true"
+            >
+              Start
+            </text>
+          )}
+          {Number.isFinite(end) && (
+            <text
+              x={clamp(selectionRight + 8, 8, 930)}
+              y="166"
+              className="ge-marker-label"
+              aria-hidden="true"
+            >
+              End
+            </text>
           )}
           <line
             x1={duration ? (playhead / duration) * 1000 : 0}
@@ -567,29 +621,58 @@ export default function GapEditor({
           <div
             className="ge-segment"
             role="group"
-            aria-label="Waveform click selection mode"
+            aria-label="Choose which marker a waveform tap sets"
           >
             <button
               type="button"
               aria-pressed={mode === "start"}
+              disabled={busy}
               onClick={() => setMode("start")}
             >
-              Set start
+              Choose start marker
             </button>
             <button
               type="button"
               aria-pressed={mode === "end"}
+              disabled={busy}
               onClick={() => setMode("end")}
             >
-              Set end
+              Choose end marker
             </button>
           </div>
         </div>
         <p id={`${id}-wave-help`} className="ge-help">
-          Click the waveform to set the selected marker, or drag across the gap.
-          Arrow keys move the selected marker by 0.1 s; Shift + arrow moves by 1
-          s. You can also enter exact times below.
+          Play or scrub to the actual gap: tap Set start here, then Set end here
+          at its end. Each pauses at that position. Or choose a marker and tap
+          the waveform, drag across the gap, or enter seconds below.
+          <span className="ge-sr-only">
+            Arrow keys move the chosen marker by 0.1 seconds; Shift plus an
+            arrow moves by 1 second.
+          </span>
         </p>
+        <div
+          className="ge-mark-here"
+          role="group"
+          aria-label="Mark at playback position"
+        >
+          <button
+            type="button"
+            className="ge-context-play"
+            disabled={!activeUrl || busy || !duration}
+            onClick={() => markHere("start")}
+          >
+            Set start here
+          </button>
+          <button
+            type="button"
+            className="ge-context-play"
+            disabled={!activeUrl || busy || !duration}
+            onClick={() => markHere("end")}
+          >
+            Set end here
+          </button>
+          <span>At playback position {clock(playhead)}</span>
+        </div>
         <div className="ge-fields">
           <label htmlFor={`${id}-start`}>
             Gap start <span>seconds</span>
@@ -600,6 +683,12 @@ export default function GapEditor({
               max={duration}
               step="0.001"
               value={startText}
+              placeholder="Not set"
+              aria-describedby={`${id}-selection-help`}
+              aria-invalid={
+                !!startText &&
+                (!Number.isFinite(start) || start < 0 || start > duration)
+              }
               disabled={busy}
               onChange={event => {
                 invalidate();
@@ -616,6 +705,15 @@ export default function GapEditor({
               max={duration}
               step="0.001"
               value={endText}
+              placeholder="Not set"
+              aria-describedby={`${id}-selection-help`}
+              aria-invalid={
+                !!endText &&
+                (!Number.isFinite(end) ||
+                  end < 0 ||
+                  end > duration ||
+                  (Number.isFinite(start) && end <= start))
+              }
               disabled={busy}
               onChange={event => {
                 invalidate();
@@ -635,15 +733,17 @@ export default function GapEditor({
             Listen from context <span aria-hidden="true">↗</span>
           </button>
         </div>
-        <p className="ge-context">
-          <span aria-hidden="true">↔</span> Leave at least{" "}
-          <strong>0.5 seconds of intact audio on each side</strong> so the
-          backup can be matched reliably.
+        <p id={`${id}-selection-help`} className="ge-guidance" role="status">
+          {selectionGuidance}
+        </p>
+        <p className="ge-help">
+          Backup tip: use a simultaneous recording of the same performance,
+          including the missing passage—not a different take.
         </p>
       </div>
       {error && (
         <div className="ge-alert" role="alert">
-          <strong>We couldn’t safely repair this gap.</strong>
+          <strong>Repair not applied.</strong>
           <p>{error}</p>
         </div>
       )}
@@ -685,7 +785,10 @@ export default function GapEditor({
             type="button"
             className={result ? "ge-secondary" : "ge-primary"}
             onClick={() => void preview()}
-            disabled={busy || !duration || !backup.samples.length}
+            disabled={
+              busy || !contextReady || !duration || !backup.samples.length
+            }
+            aria-describedby={`${id}-selection-help`}
           >
             {busy
               ? "Matching locally…"
